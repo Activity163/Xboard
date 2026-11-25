@@ -66,6 +66,7 @@ return [
         WorkerStarting::class => [
             EnsureUploadedFilesAreValid::class,
             EnsureUploadedFilesCanBeMoved::class,
+            \App\Listeners\RestoreMemoryLimit::class,
         ],
 
         RequestReceived::class => [
@@ -80,6 +81,8 @@ return [
 
         RequestTerminated::class => [
             FlushUploadedFiles::class,
+            // UniProxy/user 会临时取消内存上限，请求结束后恢复（F-13）
+            \App\Listeners\RestoreMemoryLimit::class,
         ],
 
         TaskReceived::class => [
