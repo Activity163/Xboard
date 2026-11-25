@@ -42,14 +42,14 @@
 | `app/` 代码行数 | 31,098 | **16,864**（−46%） |
 | PHP 文件数 | 400+ | **131** |
 | 节点协议 | 11 种 | **3 种** |
-| XrayR 接口 | 6 个 | **3 个** |
+| XrayR 接口 | 6 个 | **5 个** |
 | 控制器 | 40+ | **22** |
 
 ### 保留
 
 | 模块 | 说明 |
 |---|---|
-| **XrayR 对接** | `config` / `user` / `push` 三条链路，支持 ETag / 304 |
+| **XrayR 对接** | `config` / `user`（ETag / 304）、`push` 流量、`alive` 在线设备、`status` 负载与同步状态；节点禁用即停服 |
 | 节点管理 | vmess / vless（REALITY、flow、encryption）/ shadowsocks（含 2022 系列） |
 | 权限组 | 控制哪些用户能用哪些节点 |
 | 路由管理 | 节点级分流规则 |
@@ -67,7 +67,7 @@
 | 通知 | 邮件（含邮箱验证、邮件链接登录）· Telegram 机器人 |
 | 统计 | 收入统计 · 用户流量日志 · 节点负载历史 |
 | 运维 | 在线更新 · 数据库备份 · 多主题切换 |
-| 基础设施 | WebSocket 节点通道 · 机器节点集群 · 流量审计队列 · 设备状态上报 |
+| 基础设施 | WebSocket 节点通道 · 机器节点集群 · 流量审计队列（节点负载与在线状态改由 UniProxy `status` / `alive` 上报，只存缓存不落库） |
 | 协议 | trojan · hysteria · tuic · anytls · socks · naive · http · mieru |
 | 依赖 | stripe · google-cloud-storage · workerman · spatie-db-dumper · ip2region · linfo 等 |
 
@@ -232,15 +232,56 @@ $d = new PDO("sqlite:/www/.docker/.data/database.sqlite");
 foreach ($d->query("select value from v2_settings where name=\"server_token\"") as $r) echo $r["value"], "\n";'
 ```
 
-面板侧实现三个接口（`app/Http/Controllers/V1/Server/UniProxyController.php`）：
+面板侧实现五个接口（`app/Http/Controllers/V1/Server/UniProxyController.php`）：
 
 | 接口 | 作用 |
 |---|---|
-| `GET /api/v1/server/UniProxy/config` | 下发节点配置（REALITY / multiplex / 路由规则） |
+| `GET /api/v1/server/UniProxy/config` | 下发节点配置（传输、TLS / REALITY、阻断路由等） |
 | `GET /api/v1/server/UniProxy/user` | 下发该节点的可用用户列表 |
 | `POST /api/v1/server/UniProxy/push` | 接收流量上报，入队后落到 `v2_user.u` / `.d` |
+| `POST /api/v1/server/UniProxy/alive` | 接收在线用户 `{"uid": ["ip", ...]}`：节点列表「在线人数」、用户「在线设备数 / 最后在线时间」 |
+| `POST /api/v1/server/UniProxy/status` | 接收负载与同步状态：节点状态悬浮框里的 CPU / 内存 / 磁盘 / 运行指标 |
 
-前两个支持 `ETag` / `304`，XrayR 轮询时不会重复传输。
+前两个支持 `ETag` / `304`，XrayR 轮询时不会重复传输。后两个每个上报周期一次，数据只放缓存，节点停报 5 分钟后过期。
+
+节点状态圆点：红 = 未运行（5 分钟没拉过配置）；黄 = 无人使用或异常（没有流量上报，**或节点拒绝了最新配置**）；绿 = 正常。
+节点拒绝配置时仍用上一份有效配置运行，悬浮框里「内核状态」显示 OFF，具体原因见面板日志
+（`Node rejected its configuration`）或接口 `/server/manage/getNodes` 返回的 `metrics.sync_error`。
+
+节点在后台被关闭（`enabled = false`）后，`config` / `user` 返回 `410` + 响应头 `X-Node-State: disabled`，
+XrayR 据此立即停止服务；`push` 仍可用，用于回收下线前的流量。面板前的 CDN / 反代需透传这个响应头。
+
+#### REALITY 的 dest / xver
+
+节点保存接口（`/server/manage/save`）接受 `protocol_settings.reality_settings.dest` 和 `.xver`
+（PROXY protocol 版本 0 / 1 / 2），只下发给 XrayR，不进订阅。后台表单没有这两个输入框，需要用 API 设置；
+不填时 XrayR 回落到 `server_name:server_port`（端口为空按 443）。
+
+#### 后台能选、但 XrayR 用不了的选项
+
+前端编译自上游完整版，表单里有些选项节点后端并不支持。保存节点时会被拦下并给出提示：
+
+| 选项 | 原因 |
+|---|---|
+| 多路复用（multiplex） | xray-core 不支持 sing-box 的 smux / yamux / h2mux，订阅下发后客户端连不上 |
+| ECH | XrayR 未接入 ECH，订阅下发后客户端握手失败 |
+| 自定义出站 / 自定义路由 | XrayR 不读取，配置不生效 |
+| 路由规则中的 dns / direct / proxy | XrayR 只执行 block（阻断） |
+| 传输 h2 / kcp / quic、SS 加密 aes-192-gcm / 2022-blake3-chacha20、flow xtls-rprx-direct / splice | xray-core 或 XrayR 不支持，节点起不来 |
+| SS 插件 v2ray-plugin 等、obfs=tls | 只支持 simple-obfs 的 http 模式（`plugin=obfs`，`plugin_opts=obfs=http;obfs-host=…`，参数不能为空） |
+| XHTTP mode 不在 auto / packet-up / stream-up / stream-one 内 | XrayR 构建失败 |
+| 证书配置的 self / content 模式 | XrayR 用本地 CertConfig，面板证书配置只用于比对告警 |
+
+其中多路复用和 ECH 即使存量节点还开着，订阅也不会再下发（`ServerService::stripUnsupportedClientFeatures` 兜底）。
+其余选项要到下次编辑保存时才会被校验，可以先用 SQL 找出来（SQLite）：
+
+```sql
+SELECT id, name FROM v2_server
+WHERE json_extract(protocol_settings, '$.multiplex.enabled') IN (1, 'true')
+   OR json_extract(protocol_settings, '$.tls_settings.ech.enabled') IN (1, 'true')
+   OR (custom_outbounds IS NOT NULL AND custom_outbounds NOT IN ('null', '[]', '{}'))
+   OR (custom_routes IS NOT NULL AND custom_routes NOT IN ('null', '[]', '{}'));
+```
 
 ### 订阅链接
 
@@ -267,14 +308,21 @@ foreach ($d->query("select email, token from v2_user") as $r) echo $r["email"], 
 
 ```php
 whereIn('group_id', $node->group_ids)                    // 权限组要包含该节点
-whereRaw('u + d < transfer_enable')                      // 没跑超流量
+where(fn ($q) => $q->where('transfer_enable', 0)          // 不限量，或
+                    ->orWhereRaw('u + d < transfer_enable')) // 没跑超流量
 where(fn ($q) => $q->where('expired_at', '>=', time())
                     ->orWhere('expired_at', null))       // 没过期
 where('banned', 0)                                       // 没被封
 ```
 
+`transfer_enable = 0` 表示不限量（以前会被 `u + d < 0` 排除，永远下发不到节点）。
+
 **`plan_id` 一次都不出现。** 四个条件任一不满足，节点就看不到这个人，
 表现为「面板里有用户、XrayR 日志也正常、但客户端就是连不上」。
+
+另外两个开关作用在节点上：节点 `enabled = false` 时 XrayR 整个停止服务（见[对接 XrayR](#对接-xrayr)）；
+节点设了流量上限（`v2_server.transfer_enable`）且 `u + d` 已用满时，订阅里不再出现这个节点。
+节点的 `u` / `d` 由 `TrafficFetchJob` 按「本批流量 × 节点倍率」累加，后台「重置节点流量」清的就是它。
 
 ### `expired_at`：`0` 和 `NULL` 不是一回事
 
@@ -313,6 +361,7 @@ where('banned', 0)                                       // 没被封
 | 到期 | 无 |
 
 想加新套餐直接往 `v2_plan` 插行，字段参考 `app/Models/Plan.php` 的注释。
+`transfer_enable` 写 `0` 即不限量。
 
 > ⚠️ `plan.reset_traffic_method` 目前**只是标记**。
 > `TrafficResetService` 读的是全局设置 `reset_traffic_method`，
@@ -324,6 +373,9 @@ where('banned', 0)                                       // 没被封
 其中 `/server/machine/fetch` 在**节点管理页**（保留页）被以 60 秒间隔轮询。
 
 所以 `StubController` + `AdminRoute.php` 末尾的通配路由必须保留，否则后台每 60 秒刷一次 404。
+
+> 机器节点集群已移除：`v2_server.machine_id` 字段与外键仍在（为兼容迁移），但没有任何功能依赖它，
+> 节点编辑页的「机器」选项请留空。
 
 - 列表类 action → `[]`
 - 写操作类 → `true`
@@ -391,6 +443,10 @@ docker exec xboard ps -o args | grep -oE 'octane:start|horizon|redis-server' | s
 > `ps` 是 BusyBox 版，**不支持** `aux --sort`，只能用 `ps -o args`。
 
 启动后内存占用约 **350–400 MiB**（2 核 / 2 GB 机器，`RESOURCE_PROFILE=balanced`）。
+
+> `UniProxy/user` 序列化大用户列表时会临时取消内存上限。Octane worker 常驻，
+> `app/Listeners/RestoreMemoryLimit.php`（注册在 `config/octane.php` 的 `WorkerStarting` / `RequestTerminated`）
+> 负责在请求结束后恢复原值。改动 `config/octane.php` 的监听器时别把它删掉。
 
 ### 定时任务
 
@@ -460,26 +516,28 @@ app/
 ├── Console/Commands/     xboard:install / reset:traffic / reset:log / cleanup:online-status
 ├── Http/
 │   ├── Controllers/
-│   │   ├── V1/Server/    UniProxyController ← XrayR 对接（核心）
+│   │   ├── V1/Server/    UniProxyController ← XrayR 对接（核心：config / user / push / alive / status）
 │   │   ├── V1/Client/    订阅下发
 │   │   ├── V1/Passport/  登录注册
 │   │   ├── V1/User/      用户自助
 │   │   ├── V2/Admin/     后台管理 API + StubController（降级路由）
 │   │   └── V2/Client/    App 配置
-│   ├── Middleware/       Server（XrayR 鉴权）· Admin · User · Client
-│   ├── Requests/         Admin / Passport / User / Staff 四套表单校验
+│   ├── Middleware/       Server（XrayR 鉴权 + 节点禁用信号）· Admin · User · Client
+│   ├── Requests/         Admin / Passport / User / Staff 四套表单校验（ServerSave 拦截 XrayR 不支持的节点配置）
 │   └── Routes/           V1 / V2 路由定义
 ├── Models/               User / Plan / Server / ServerGroup / ServerRoute /
 │                         TrafficResetLog / Setting / Plugin / AdminAuditLog
+├── Listeners/            RestoreMemoryLimit（Octane worker 内存上限复位）
 ├── Observers/            UserObserver ← applyPlan() 在这里
 ├── Protocols/            订阅格式渲染（11 种，动态扫描加载，勿删）
 ├── Services/
-│   ├── ServerService.php        节点配置与用户下发
+│   ├── ServerService.php        节点配置与用户下发、订阅节点列表
+│   ├── NodeReportService.php    XrayR 在线 / 负载 / 同步状态上报
 │   ├── TrafficResetService.php  流量重置
 │   ├── AuthService.php          会话与鉴权
 │   └── Plugin/                  插件钩子系统
 ├── Support/              Setting（带 Redis 缓存）· ProtocolManager
-└── Jobs/                 TrafficFetchJob（流量落库）
+└── Jobs/                 TrafficFetchJob（用户与节点流量落库）
 
 .docker/                  Dockerfile 配套（supervisor / caddy / entrypoint）
 compose.image.yaml        唯一的部署文件

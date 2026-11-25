@@ -18,6 +18,8 @@ class ServerRoute
                 $route->get('config', [UniProxyController::class, 'config']);
                 $route->get('user', [UniProxyController::class, 'user']);
                 $route->post('push', [UniProxyController::class, 'push']);
+                $route->post('alive', [UniProxyController::class, 'alive']);
+                $route->post('status', [UniProxyController::class, 'status']);
             });
         });
     }

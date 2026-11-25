@@ -28,6 +28,10 @@ class ServerService
             'is_online',
             'available_status',
             'cache_key',
+            // 后台节点列表的「在线人数」列与状态悬浮框（负载、运行指标）
+            'online',
+            'load_status',
+            'metrics',
         ]);
     }
 
@@ -63,7 +67,25 @@ class ServerService
             return $server;
         })->toArray();
 
-        return $servers;
+        return array_map([self::class, 'stripUnsupportedClientFeatures'], $servers);
+    }
+
+    /**
+     * 节点后端 XrayR（xray-core）不支持 sing-box 多路复用（smux / yamux / h2mux），也未接入 ECH。
+     * 存量节点即使在库里开着这两项，也不再写进订阅，否则客户端按订阅握手会连不上（F-16）。
+     * 保存节点时已由 ServerSave 拦截；这里兜底尚未重新保存的旧节点。只改下发内容，不写库。
+     */
+    public static function stripUnsupportedClientFeatures(array $server): array
+    {
+        if (!in_array($server['type'] ?? null, [Server::TYPE_VMESS, Server::TYPE_VLESS], true)) {
+            return $server;
+        }
+        foreach (['protocol_settings.multiplex.enabled', 'protocol_settings.tls_settings.ech.enabled'] as $path) {
+            if (data_get($server, $path)) {
+                data_set($server, $path, false);
+            }
+        }
+        return $server;
     }
 
     /**
@@ -79,10 +101,15 @@ class ServerService
         }
         $users = User::toBase()
             ->whereIn('group_id', $groupIds)
-            ->whereRaw('u + d < transfer_enable')
+            ->where(function ($query) {
+                $query->where('transfer_enable', 0)
+                    ->orWhereRaw('u + d < transfer_enable');
+            })
             ->where(function ($query) {
                 $query->where('expired_at', '>=', time())
-                    ->orWhere('expired_at', NULL);
+                    ->orWhere('expired_at', NULL)
+                    // expired_at = 0 表示永久有效（V2Board 传统语义），不能当作已过期。
+                    ->orWhere('expired_at', 0);
             })
             ->where('banned', 0)
             ->select([
@@ -119,7 +146,10 @@ class ServerService
         $nodeType = strtoupper($node->type);
         $nodeId = $node->id;
 
-        Cache::put(CacheKey::get("SERVER_{$nodeType}_ONLINE_USER", $nodeId), count($data), 3600);
+        // 在线人数以节点的 alive 上报为准；不上报的老版本后端，退回用本轮有流量的用户数近似
+        if (!Cache::has(CacheKey::get("SERVER_{$nodeType}_ALIVE_AT", $nodeId))) {
+            Cache::put(CacheKey::get("SERVER_{$nodeType}_ONLINE_USER", $nodeId), count($data), NodeReportService::REPORT_TTL);
+        }
         Cache::put(CacheKey::get("SERVER_{$nodeType}_LAST_PUSH_AT", $nodeId), time(), 3600);
 
         (new UserService())->trafficFetch($node, $node->type, $data);
@@ -156,8 +186,12 @@ class ServerService
             'shadowsocks' => [
                 ...$baseConfig,
                 'cipher' => $protocolSettings['cipher'],
-                'plugin' => $protocolSettings['plugin'],
-                'plugin_opts' => $protocolSettings['plugin_opts'],
+                // XrayR 只支持 simple-obfs 的 http 模式：优先读 plugin/plugin_opts
+                // （与订阅一致），obfs/obfs_settings 为旧字段，一并下发以兼容。
+                'plugin' => data_get($protocolSettings, 'plugin'),
+                'plugin_opts' => data_get($protocolSettings, 'plugin_opts'),
+                'obfs' => data_get($protocolSettings, 'obfs'),
+                'obfs_settings' => data_get($protocolSettings, 'obfs_settings'),
                 'server_key' => match ($protocolSettings['cipher']) {
                         '2022-blake3-aes-128-gcm' => Helper::getServerKey($node->created_at, 16),
                         '2022-blake3-aes-256-gcm' => Helper::getServerKey($node->created_at, 32),

@@ -10,6 +10,14 @@ use Illuminate\Http\Request;
 
 class Server
 {
+    /**
+     * 节点被禁用时返回给后端的信号：HTTP 410 + 该响应头。
+     * XrayR 只在两者同时出现时下线节点，其他错误（网络、5xx、节点不存在）
+     * 仍按"面板暂不可用"处理并保留现有服务，避免误下线。
+     */
+    public const NODE_STATE_HEADER = 'X-Node-State';
+    public const NODE_STATE_DISABLED = 'disabled';
+
     public function handle(Request $request, Closure $next, ?string $nodeType = null)
     {
         $request->validate([
@@ -46,9 +54,30 @@ class Server
         if (!$serverInfo) {
             throw new ApiException('Server does not exist');
         }
+        // 禁用的节点不再下发配置与用户，但仍接受 push，
+        // 以便后端把下线前最后一段流量上报回来。
+        if (!$serverInfo->enabled && !$this->allowsDisabledNode($request)) {
+            return response()
+                ->json([
+                    'status' => 'fail',
+                    'message' => 'Server is disabled',
+                    'data' => null,
+                    'error' => null,
+                ], 410)
+                ->header(self::NODE_STATE_HEADER, self::NODE_STATE_DISABLED);
+        }
 
         $request->attributes->set('node_info', $serverInfo);
 
         return $next($request);
+    }
+
+    /**
+     * 节点禁用后仍放行的接口：仅流量上报。
+     */
+    private function allowsDisabledNode(Request $request): bool
+    {
+        return $request->isMethod('POST')
+            && $request->route()?->getActionMethod() === 'push';
     }
 }

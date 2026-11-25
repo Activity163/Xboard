@@ -154,6 +154,10 @@ class Server extends Model
                 'private_key' => ['type' => 'string', 'default' => null],
                 'short_id' => ['type' => 'string', 'default' => null],
                 'allow_insecure' => ['type' => 'boolean', 'default' => false],
+                // 仅服务端使用（订阅不下发）：REALITY 回落目标与 PROXY protocol 版本。
+                // dest 留空时节点后端回落到 server_name:server_port。
+                'dest' => ['type' => 'string', 'default' => null],
+                'xver' => ['type' => 'integer', 'default' => 0],
             ]
         ]
     ];
@@ -204,7 +208,7 @@ class Server extends Model
         self::TYPE_VMESS => [
             'tls' => ['type' => 'integer', 'default' => 0],
             'network' => ['type' => 'string', 'default' => null],
-            'rules' => ['type' => 'array', 'default' => null],
+            // 'rules' 已移除：无任何消费方（节点后端与订阅都不读），下次保存时从 protocol_settings 中清掉
             'network_settings' => ['type' => 'array', 'default' => null],
             'tls_settings' => self::TLS_SETTINGS_CONFIGURATION,
             ...self::MULTIPLEX_CONFIGURATION,
@@ -324,6 +328,10 @@ class Server extends Model
         if (!$this->last_push_at || ($now - self::CHECK_INTERVAL) >= $this->last_push_at) {
             return self::STATUS_ONLINE_NO_PUSH;
         }
+        // 节点后端拒绝了最新配置（仍用上一份有效配置运行）：显示为黄色「无人使用或异常」（F-14）
+        if (data_get($this->metrics, 'sync_error')) {
+            return self::STATUS_ONLINE_NO_PUSH;
+        }
         return self::STATUS_ONLINE;
     }
 
@@ -368,6 +376,43 @@ class Server extends Model
                 return Cache::get(CacheKey::get("SERVER_{$type}_LAST_PUSH_AT", $serverId));
             }
         );
+    }
+
+    /**
+     * 在线人数（节点 alive 上报；老版本后端退回为最近一轮有流量的用户数）
+     */
+    protected function online(): Attribute
+    {
+        return Attribute::make(
+            get: fn () => (int) Cache::get(CacheKey::get('SERVER_' . strtoupper($this->type) . '_ONLINE_USER', $this->parent_id ?: $this->id), 0)
+        );
+    }
+
+    /**
+     * 负载状态：{cpu, mem{total,used}, swap{total,used}, disk{total,used}, updated_at}
+     */
+    protected function loadStatus(): Attribute
+    {
+        return Attribute::make(
+            get: fn () => Cache::get(CacheKey::get('SERVER_' . strtoupper($this->type) . '_LOAD_STATUS', $this->parent_id ?: $this->id))
+        );
+    }
+
+    /**
+     * 运行指标：uptime、用户数、内核（同步）状态、最近一次同步错误等
+     */
+    protected function metrics(): Attribute
+    {
+        return Attribute::make(
+            get: function () {
+                $metrics = Cache::get(CacheKey::get('SERVER_' . strtoupper($this->type) . '_METRICS', $this->parent_id ?: $this->id));
+                if (!is_array($metrics)) {
+                    return null;
+                }
+                $metrics['active_users'] = $this->online;
+                return $metrics;
+            }
+        )->shouldCache();
     }
 
     /**

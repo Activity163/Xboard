@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\V1\Server;
 
 use App\Http\Controllers\Controller;
+use App\Services\NodeReportService;
 use App\Services\ServerService;
 use Illuminate\Http\Request;
 
@@ -15,7 +16,9 @@ class UniProxyController extends Controller
 
     public function user(Request $request)
     {
-        ini_set('memory_limit', -1);
+        // 大用户量节点的列表序列化需要较多内存，临时取消上限；
+        // Octane 下由 RestoreMemoryLimit 在请求结束后恢复（F-13）。
+        ini_set('memory_limit', '-1');
         $node = $this->getNodeInfo($request);
 
         ServerService::touchNode($node);
@@ -41,6 +44,32 @@ class UniProxyController extends Controller
 
         ServerService::processTraffic($node, $res);
 
+        return $this->success(true);
+    }
+
+    /**
+     * 在线用户上报：{"uid": ["ip", ...]}，空对象表示当前无人在线。
+     */
+    public function alive(Request $request)
+    {
+        $data = json_decode($request->getContent(), true);
+        if (!is_array($data)) {
+            return $this->fail([422, 'Invalid data format']);
+        }
+        NodeReportService::recordOnlineUsers($this->getNodeInfo($request), $data);
+        return $this->success(true);
+    }
+
+    /**
+     * 负载与同步状态上报（F-07 / F-14）。
+     */
+    public function status(Request $request)
+    {
+        $data = json_decode($request->getContent(), true);
+        if (!is_array($data)) {
+            return $this->fail([422, 'Invalid data format']);
+        }
+        NodeReportService::recordStatus($this->getNodeInfo($request), $data);
         return $this->success(true);
     }
 
