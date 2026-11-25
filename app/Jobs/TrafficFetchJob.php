@@ -40,5 +40,17 @@ class TrafficFetchJob implements ShouldQueue
                     ['t' => time()]
                 );
         }
+
+        // 同步累计节点总流量
+        $totalU = 0;
+        $totalD = 0;
+        foreach ($this->data as $v) {
+            $totalU += $v[0];
+            $totalD += $v[1];
+        }
+        \App\Models\Server::where('id', $this->server['id'])->incrementEach([
+            'u' => $totalU * $this->server['rate'],
+            'd' => $totalD * $this->server['rate'],
+        ]);
     }
 }
