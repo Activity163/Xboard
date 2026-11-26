@@ -56,7 +56,9 @@ class Server
         }
         // 禁用的节点不再下发配置与用户，但仍接受 push，
         // 以便后端把下线前最后一段流量上报回来。
-        if (!$serverInfo->enabled && !$this->allowsDisabledNode($request)) {
+        // 只有显式 false 才算禁用：存量库里的 NULL（迁移 2026_04_18
+        // 之前没有这一列，之后也没回填）等价于旧行为的启用。
+        if ($serverInfo->enabled === false && !$this->allowsDisabledNode($request)) {
             return response()
                 ->json([
                     'status' => 'fail',
