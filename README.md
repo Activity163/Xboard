@@ -39,8 +39,8 @@
 
 | 指标 | 原版 | 本版 |
 |---|---|---|
-| `app/` 代码行数 | 31,098 | **16,864**（−46%） |
-| PHP 文件数 | 400+ | **131** |
+| `app/` 代码行数 | 31,098 | **17,374**（−44%） |
+| PHP 文件数 | 400+ | **133** |
 | 节点协议 | 11 种 | **3 种** |
 | XrayR 接口 | 6 个 | **5 个** |
 | 控制器 | 40+ | **22** |
@@ -311,7 +311,8 @@ whereIn('group_id', $node->group_ids)                    // 权限组要包含�
 where(fn ($q) => $q->where('transfer_enable', 0)          // 不限量，或
                     ->orWhereRaw('u + d < transfer_enable')) // 没跑超流量
 where(fn ($q) => $q->where('expired_at', '>=', time())
-                    ->orWhere('expired_at', null))       // 没过期
+                    ->orWhere('expired_at', null)        // 永久
+                    ->orWhere('expired_at', 0))          // 旧库的永久
 where('banned', 0)                                       // 没被封
 ```
 
@@ -324,15 +325,17 @@ where('banned', 0)                                       // 没被封
 节点设了流量上限（`v2_server.transfer_enable`）且 `u + d` 已用满时，订阅里不再出现这个节点。
 节点的 `u` / `d` 由 `TrafficFetchJob` 按「本批流量 × 节点倍率」累加，后台「重置节点流量」清的就是它。
 
-### `expired_at`：`0` 和 `NULL` 不是一回事
+### `expired_at`：`0` 与 `NULL` 都表示永久
 
 | 值 | 含义 | 能否连上 |
 |---|---|---|
-| `NULL` | 永久有效（`orWhere(... , null)` 会转成 `IS NULL`） | ✅ |
-| `0` | **已过期**（`0 >= time()` 为假，且不是 NULL） | ❌ |
+| `NULL` | 永久有效（`orWhere(..., null)` 会转成 `IS NULL`） | ✅ |
+| `0` | 永久有效（V2Board 传统语义，`orWhere('expired_at', 0)` 显式放行） | ✅ |
 | 未来时间戳 | 到期前有效 | ✅ |
+| 过去的时间戳 | 已过期 | ❌ |
 
-新建用户如果这个字段是 `0`，会被判定为已过期。分配订阅会自动清成 `NULL`。
+旧库里有大量 `expired_at = 0` 的用户，早先的查询只认 `>= time()` 和 `NULL`，会把这批人全部挡在节点之外；
+`getAvailableUsers()` 现在额外放行 `0`。分配订阅时 `applyPlan()` 统一写成 `NULL`，两种写法都能连。
 
 ### 订阅（plan）只是模板
 
@@ -598,7 +601,7 @@ docker exec xboard php /www/artisan cache:clear
 **6. 用户显示正常但客户端连不上**
 
 按[四个字段](#用户能不能连上节点只看四个字段)逐条对。最常见是 `group_id = NULL`
-（节点 `group_ids` 是 `["1"]`，匹配不上）或 `expired_at = 0`。
+（节点 `group_ids` 是 `["1"]`，匹配不上）、`banned = 1`，或 `expired_at` 是过去的时间戳。
 
 ```bash
 docker exec xboard php -r '
