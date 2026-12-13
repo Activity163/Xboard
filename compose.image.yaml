@@ -41,7 +41,9 @@ services:
       - ./plugins:/www/plugins
       - redis-data:/data
     environment:
-      - RESOURCE_PROFILE=balanced      # minimal | balanced | performance | auto
+      - RESOURCE_PROFILE=minimal       # 1 octane + 1 horizon is enough for a single-tenant panel
+      - OCTANE_WORKERS=1               # explicit: do not scale with host size
+      - HORIZON_MAX_PROCESSES=1        # only the traffic_fetch queue is used
       - ENABLE_HORIZON=true
       - ENABLE_CADDY=false             # 用外挂 Caddy，Octane 直接绑 7001
       - docker=true

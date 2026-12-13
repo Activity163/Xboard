@@ -242,6 +242,10 @@ foreach ($d->query("select value from v2_settings where name=\"server_token\"") 
 | `POST /api/v1/server/UniProxy/alive` | 接收在线用户 `{"uid": ["ip", ...]}`：节点列表「在线人数」、用户「在线设备数 / 最后在线时间」 |
 | `POST /api/v1/server/UniProxy/status` | 接收负载与同步状态：节点状态悬浮框里的 CPU / 内存 / 磁盘 / 运行指标 |
 
+> **节点鉴权**：每个请求携带通讯密钥。面板优先读请求头 `X-Node-Token`，并继续接受 `token` 查询参数（旧版 XrayR）。
+> 密钥放进 URL 会进入访问日志、反向代理与 CDN 记录；升级面板后把节点的 `ApiConfig.TokenInHeader` 打开即可彻底移出 URL。
+> 校验使用 `hash_equals` 常量时间比较，未初始化 `server_token` 时一律拒绝。
+
 前两个支持 `ETag` / `304`，XrayR 轮询时不会重复传输。后两个每个上报周期一次，数据只放缓存，节点停报 5 分钟后过期。
 
 节点状态圆点：红 = 未运行（5 分钟没拉过配置）；黄 = 无人使用或异常（没有流量上报，**或节点拒绝了最新配置**）；绿 = 正常。
@@ -250,6 +254,11 @@ foreach ($d->query("select value from v2_settings where name=\"server_token\"") 
 
 节点在后台被关闭（`enabled = false`）后，`config` / `user` 返回 `410` + 响应头 `X-Node-State: disabled`，
 XrayR 据此立即停止服务；`push` 仍可用，用于回收下线前的流量。面板前的 CDN / 反代需透传这个响应头。
+
+节点在后台被**删除**、而节点端仍指向它的 ID 时，`config` / `user` 返回 `404` + 响应头 `X-Node-State: absent`。
+XrayR 按与「关闭」相同的方式处理：停止服务、删除本地快照、继续轮询；面板重新创建同 ID 的节点后自动恢复。
+这样不会留下「面板里没有、节点还在服务」的幽灵节点。反代/路由造成的**裸 404**（无该响应头）仍按「面板暂不可用」
+处理并保留快照，不会误下线——旧版 XrayR 也只把它当普通 404，行为与改动前一致。
 
 #### REALITY 的 dest / xver
 
@@ -445,7 +454,21 @@ docker exec xboard ps -o args | grep -oE 'octane:start|horizon|redis-server' | s
 
 > `ps` 是 BusyBox 版，**不支持** `aux --sort`，只能用 `ps -o args`。
 
-启动后内存占用约 **350–400 MiB**（2 核 / 2 GB 机器，`RESOURCE_PROFILE=balanced`）。
+启动后内存占用（本环境实测，2 核 / 2 GB，`ENABLE_CADDY=false`）：
+
+| `RESOURCE_PROFILE` | 自动算出的 worker | `docker stats` |
+|---|---|---|
+| `balanced`（原默认） | octane 2 + horizon 2 | 394 MiB |
+| `minimal` + 显式 `OCTANE_WORKERS=1` / `HORIZON_MAX_PROCESSES=1` | octane 1 + horizon 1 | **346–360 MiB** |
+
+单租户面板（2 个用户、一个 `traffic_fetch` 队列）用 1+1 足够，`compose.image.yaml` 里已按此配置。
+
+> **不要设 `OCTANE_TASK_WORKERS=0`**。实测 351.8 MiB → 390.9 MiB：Swoole 把 0 当成"未设置"，
+> 退化成 `task_worker_num = worker_num`，反而多一个 worker。要省内存就设 `1`（默认）。
+
+> 容器没有 cgroup 内存上限时，entrypoint 按 `MemAvailable` 与 `MEM_FALLBACK_MIB`（默认 1024）两者较小值
+> 估预算。想让自动调参按真实配额算，给容器加 `mem_limit`（例如 `mem_limit: 1g`），它会据 cgroup v2
+> 的 `memory.max` 重新计算。
 
 > `UniProxy/user` 序列化大用户列表时会临时取消内存上限。Octane worker 常驻，
 > `app/Listeners/RestoreMemoryLimit.php`（注册在 `config/octane.php` 的 `WorkerStarting` / `RequestTerminated`）
