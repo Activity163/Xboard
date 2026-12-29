@@ -7,6 +7,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Admin\ServerSave;
 use App\Models\Server;
 use App\Models\ServerGroup;
+use App\Services\ExternalNodeImportService;
 use App\Services\ServerService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -58,6 +59,28 @@ class ManageController extends Controller
                 return $this->fail([400202, '服务器不存在']);
             }
             try {
+                if ($server->isExternal()) {
+                    // 外部节点保持来源标记与固定凭据；现有前端表单不认识的字段做保留，
+                    // 避免改个名字/分组后把外部 UUID 或 ECH DoH 参数洗掉。
+                    $params['node_source'] = Server::SOURCE_EXTERNAL;
+                    if (empty($params['external_password'])) {
+                        unset($params['external_password']);
+                    }
+                    // 协议类型由分享链接决定，禁止后台表单直接改 type 导致配置结构错位
+                    unset($params['type']);
+                    if (isset($params['port'])) {
+                        $params['server_port'] = $params['port'];
+                    }
+                    $oldDoh = data_get($server->protocol_settings, 'tls_settings.ech.doh_url');
+                    if ($oldDoh !== null && isset($params['protocol_settings']) && is_array($params['protocol_settings'])) {
+                        $ech = data_get($params, 'protocol_settings.tls_settings.ech');
+                        if (is_array($ech) && !array_key_exists('doh_url', $ech)) {
+                            data_set($params, 'protocol_settings.tls_settings.ech.doh_url', $oldDoh);
+                        }
+                    }
+                } elseif (!$request->has('external_password')) {
+                    unset($params['external_password']);
+                }
                 $server->update($params);
                 return $this->success(true);
             } catch (\Exception $e) {
@@ -82,6 +105,35 @@ class ManageController extends Controller
         } catch (\Exception $e) {
             Log::error($e);
             return $this->fail([500, '创建失败']);
+        }
+    }
+
+    /**
+     * 导入单条/多条外部分享链接（vless://、vmess://、ss://），保存为只进订阅的外部节点。
+     */
+    public function importLinks(Request $request)
+    {
+        $params = $request->validate([
+            'links' => 'required',
+            'group_ids' => 'nullable|array',
+            'name_prefix' => 'nullable|string|max:50',
+            'rate' => 'nullable|numeric|min:0',
+            'show' => 'nullable|boolean',
+        ]);
+        if (!is_string($params['links']) && !is_array($params['links'])) {
+            return $this->fail([422, 'links 必须是分享链接文本或字符串数组']);
+        }
+
+        try {
+            $result = (new ExternalNodeImportService())->import($params['links'], [
+                'group_ids' => $params['group_ids'] ?? null,
+                'name_prefix' => $params['name_prefix'] ?? '',
+                'rate' => $params['rate'] ?? 0,
+                'show' => $params['show'] ?? true,
+            ]);
+            return $this->success($result);
+        } catch (\InvalidArgumentException $e) {
+            return $this->fail([422, $e->getMessage()]);
         }
     }
 

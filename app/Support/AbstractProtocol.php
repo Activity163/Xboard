@@ -159,6 +159,9 @@ abstract class AbstractProtocol
                     if ($actualValue === null) {
                         return false;
                     }
+                    if (is_bool($actualValue)) {
+                        $actualValue = $actualValue ? 1 : 0;
+                    }
                     if (!is_string($actualValue) && !is_int($actualValue)) {
                         return false;
                     }
@@ -178,6 +181,10 @@ abstract class AbstractProtocol
 
             if ($actualValue === null) {
                 continue;
+            }
+            // 布尔功能开关（如 ech.enabled）映射为 1/0 键，否则会被当作非标量跳过过滤
+            if (is_bool($actualValue)) {
+                $actualValue = $actualValue ? 1 : 0;
             }
             if (!is_string($actualValue) && !is_int($actualValue)) {
                 continue;

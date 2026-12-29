@@ -346,8 +346,8 @@ class UserController extends Controller
                             $user->email,
                             number_format($user->balance / 100, 2),
                             number_format($user->commission_balance / 100, 2),
-                            Helper::trafficConvert($user->transfer_enable),
-                            Helper::trafficConvert($user->transfer_enable - ($user->u + $user->d)),
+                            $user->hasUnlimitedTraffic() ? '不限量' : Helper::trafficConvert($user->transfer_enable),
+                            $user->hasUnlimitedTraffic() ? '不限量' : Helper::trafficConvert($user->getRemainingTraffic()),
                             $user->expired_at ? date('Y-m-d H:i:s', $user->expired_at) : '长期有效',
                             Helper::getSubscribeUrl($user->token)
                         ];

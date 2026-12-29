@@ -42,8 +42,17 @@ class ServerService
      */
     public static function getAvailableServers(User $user): array
     {
-        $servers = Server::whereJsonContains('group_ids', (string) $user->group_id)
+        $groupId = (int) $user->group_id;
+        $servers = Server::where(function ($query) use ($groupId) {
+                // 正常写入均为字符串；同时兼容旧库/旧客户端写入的数字元素。
+                $query->whereJsonContains('group_ids', (string) $groupId)
+                    ->orWhereJsonContains('group_ids', $groupId);
+            })
             ->where('show', true)
+            ->where(function ($query) {
+                // 只有显式 false 才是禁用；旧库里的 NULL 等价于启用。
+                $query->whereNull('enabled')->orWhere('enabled', true);
+            })
             ->where(function ($query) {
                 $query->whereNull('transfer_enable')
                     ->orWhere('transfer_enable', 0)
@@ -54,20 +63,33 @@ class ServerService
             ->append(['last_check_at', 'last_push_at', 'is_online', 'available_status', 'cache_key', 'server_key']);
 
         $servers = collect($servers)->map(function ($server) use ($user) {
-            // 判断动态端口
-            if (str_contains($server->port, '-')) {
-                $port = $server->port;
-                $server->port = (int) Helper::randomPort($port);
-                $server->ports = $port;
-            } else {
-                $server->port = (int) $server->port;
-            }
-            $server->password = $server->generateServerPassword($user);
-            $server->rate = $server->getCurrentRate();
-            return $server;
+            return self::formatSubscriptionServer($server, $user);
         })->toArray();
 
         return array_map([self::class, 'stripUnsupportedClientFeatures'], $servers);
+    }
+
+    /**
+     * 将 Server 模型转换为订阅生成器使用的数组（含端口处理与凭据计算）。
+     * 外部节点使用链接自带的固定凭据 external_password；本地节点按用户 UUID 派生。
+     */
+    public static function formatSubscriptionServer(Server $server, User $user): array
+    {
+        // 判断动态端口
+        if (str_contains((string) $server->port, '-')) {
+            $port = $server->port;
+            $server->port = (int) Helper::randomPort($port);
+            $server->ports = $port;
+        } else {
+            $server->port = (int) $server->port;
+        }
+        if ($server->isExternal()) {
+            $server->password = (string) ($server->external_password ?? '');
+        } else {
+            $server->password = $server->generateServerPassword($user);
+        }
+        $server->rate = $server->getCurrentRate();
+        return $server->toArray();
     }
 
     /**
@@ -77,6 +99,10 @@ class ServerService
      */
     public static function stripUnsupportedClientFeatures(array $server): array
     {
+        // 外部节点后端不是本面板的 XrayR，不应套用 XrayR 的 ECH / multiplex 限制。
+        if (($server['node_source'] ?? null) === Server::SOURCE_EXTERNAL) {
+            return $server;
+        }
         if (!in_array($server['type'] ?? null, [Server::TYPE_VMESS, Server::TYPE_VLESS], true)) {
             return $server;
         }
@@ -99,25 +125,16 @@ class ServerService
         if (empty($groupIds)) {
             return collect();
         }
-        $users = User::toBase()
+        $users = User::query()
+            ->serviceAvailable()
             ->whereIn('group_id', $groupIds)
-            ->where(function ($query) {
-                $query->where('transfer_enable', 0)
-                    ->orWhereRaw('u + d < transfer_enable');
-            })
-            ->where(function ($query) {
-                $query->where('expired_at', '>=', time())
-                    ->orWhere('expired_at', NULL)
-                    // expired_at = 0 表示永久有效（V2Board 传统语义），不能当作已过期。
-                    ->orWhere('expired_at', 0);
-            })
-            ->where('banned', 0)
             ->select([
                 'id',
                 'uuid',
                 'speed_limit',
                 'device_limit'
             ])
+            ->toBase()
             ->get();
         return HookManager::filter('server.users.get', $users, $node);
     }
@@ -134,12 +151,9 @@ class ServerService
      */
     public static function processTraffic(Server $node, array $traffic): void
     {
-        $data = array_filter($traffic, fn($item) =>
-            is_array($item) && count($item) === 2
-            && is_numeric($item[0]) && is_numeric($item[1])
-        );
+        $data = self::normalizeTrafficReport($traffic);
 
-        if (empty($data)) {
+        if ($data === null || empty($data)) {
             return;
         }
 
@@ -153,6 +167,47 @@ class ServerService
         Cache::put(CacheKey::get("SERVER_{$nodeType}_LAST_PUSH_AT", $nodeId), time(), 3600);
 
         (new UserService())->trafficFetch($node, $node->type, $data);
+    }
+
+    /**
+     * 严格规范化 XrayR 的 {uid: [upload, download]} 上报。
+     *
+     * 任何一项不合法就整批拒绝并返回 null，避免静默丢弃部分数据后仍回复成功，
+     * 让节点误以为账目已结清。只接受正整数 UID、非负整数流量；负数、浮点数、
+     * 布尔值、科学计数法字符串均不接受。
+     */
+    public static function normalizeTrafficReport(array $traffic): ?array
+    {
+        $normalized = [];
+        foreach ($traffic as $uid => $item) {
+            $uidString = (string) $uid;
+            if (preg_match('/^[1-9][0-9]*$/', $uidString) !== 1) {
+                return null;
+            }
+            $uidInt = filter_var($uidString, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            if ($uidInt === false || !is_array($item) || count($item) !== 2) {
+                return null;
+            }
+            $upload = self::normalizeTrafficBytes($item[0] ?? null);
+            $download = self::normalizeTrafficBytes($item[1] ?? null);
+            if ($upload === null || $download === null) {
+                return null;
+            }
+            $normalized[$uidInt] = [$upload, $download];
+        }
+        return $normalized;
+    }
+
+    private static function normalizeTrafficBytes(mixed $value): ?int
+    {
+        if (is_int($value)) {
+            return $value >= 0 ? $value : null;
+        }
+        if (!is_string($value) || preg_match('/^(0|[1-9][0-9]*)$/', $value) !== 1) {
+            return null;
+        }
+        $parsed = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]);
+        return $parsed === false ? null : $parsed;
     }
 
     /**

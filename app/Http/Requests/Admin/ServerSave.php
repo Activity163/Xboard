@@ -31,6 +31,7 @@ class ServerSave extends FormRequest
         'enabled' => 'nullable|boolean',
         'config' => 'nullable|string',
         'query_server_name' => 'nullable|string',
+        'doh_url' => 'nullable|string|max:255',
         'key' => 'nullable|string',
     ];
 
@@ -105,6 +106,7 @@ class ServerSave extends FormRequest
             'rate_time_ranges.*.rate' => 'required_with:rate_time_ranges|numeric|min:0',
             'protocol_settings' => 'array',
             'transfer_enable' => 'nullable|integer|min:0',
+            'external_password' => 'nullable|string|max:512',
         ];
     }
 
@@ -194,6 +196,12 @@ class ServerSave extends FormRequest
 
     public function rules(): array
     {
+        // 外部导入节点的后端不是本地 XrayR，后台编辑时只校验基础字段，
+        // 不套用针对 XrayR 的 cipher/network/flow/plugin 白名单。
+        if ($this->isEditingExternalNode()) {
+            return $this->getBaseRules();
+        }
+
         $type = $this->input('type');
         $rules = $this->getBaseRules();
         $protocolRules = $this->getProtocolRules($type);
@@ -205,12 +213,32 @@ class ServerSave extends FormRequest
         return $rules;
     }
 
+    private ?bool $editingExternalNodeCache = null;
+
+    private function isEditingExternalNode(): bool
+    {
+        if ($this->editingExternalNodeCache !== null) {
+            return $this->editingExternalNodeCache;
+        }
+        $id = $this->input('id');
+        if (!$id || !is_numeric($id)) {
+            return $this->editingExternalNodeCache = false;
+        }
+        return $this->editingExternalNodeCache = Server::query()
+            ->where('id', (int) $id)
+            ->where('node_source', Server::SOURCE_EXTERNAL)
+            ->exists();
+    }
+
     /**
      * 字段组合校验：单字段合法、但组合起来节点后端无法启动或客户端连不上的配置。
      */
     public function withValidator(Validator $validator): void
     {
         $validator->after(function (Validator $validator) {
+            if ($this->isEditingExternalNode()) {
+                return;
+            }
             $settings = (array) $this->input('protocol_settings', []);
             $errors = match ($this->input('type')) {
                 Server::TYPE_VLESS => [...$this->vlessCombinationErrors($settings), ...$this->xhttpErrors($settings)],
@@ -372,6 +400,7 @@ class ServerSave extends FormRequest
             'protocol_settings.tls_settings.ech.enabled' => 'ECH',
             'protocol_settings.tls_settings.ech.config' => 'ECH配置',
             'protocol_settings.tls_settings.ech.query_server_name' => 'ECH查询域名',
+            'protocol_settings.tls_settings.ech.doh_url' => 'ECH DoH地址',
             'protocol_settings.tls_settings.ech.key' => 'ECH密钥',
             'protocol_settings.tls.ech.enabled' => 'ECH',
             'protocol_settings.tls.ech.config' => 'ECH配置',

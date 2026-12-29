@@ -66,9 +66,9 @@ MEM_MIB=$(detect_mem_mib)
 #   auto        - same as balanced.
 : "${RESOURCE_PROFILE:=auto}"
 case "$RESOURCE_PROFILE" in
-    minimal)     RESERVED_MIB=200; SLOT_MIB=100; OCT_NUM=1; OCT_DEN=1; OCT_FORCE=1; auto_horizon_mem=128; auto_octane_gc=64 ;;
-    performance) RESERVED_MIB=400; SLOT_MIB=70;  OCT_NUM=1; OCT_DEN=3; OCT_FORCE=0; auto_horizon_mem=384; auto_octane_gc=256 ;;
-    balanced|auto|*) RESERVED_MIB=300; SLOT_MIB=80;  OCT_NUM=1; OCT_DEN=4; OCT_FORCE=0; auto_horizon_mem=256; auto_octane_gc=128 ;;
+    minimal)     RESERVED_MIB=200; SLOT_MIB=100; OCT_NUM=1; OCT_DEN=1; OCT_FORCE=1; auto_horizon_mem=128; auto_queue_mem=64; auto_octane_gc=64 ;;
+    performance) RESERVED_MIB=400; SLOT_MIB=70;  OCT_NUM=1; OCT_DEN=3; OCT_FORCE=0; auto_horizon_mem=384; auto_queue_mem=256; auto_octane_gc=256 ;;
+    balanced|auto|*) RESERVED_MIB=300; SLOT_MIB=80;  OCT_NUM=1; OCT_DEN=4; OCT_FORCE=0; auto_horizon_mem=256; auto_queue_mem=128; auto_octane_gc=128 ;;
 esac
 
 BUDGET=$(( MEM_MIB - RESERVED_MIB ))
@@ -96,24 +96,56 @@ fi
 : "${OCTANE_MAX_REQUESTS:=500}"
 : "${OCTANE_GARBAGE_MB:=$auto_octane_gc}"
 : "${OCTANE_MAX_EXECUTION_TIME:=60}"
+: "${OCTANE_CACHE_ROWS:=32}"
+: "${OCTANE_CACHE_BYTES:=512}"
 : "${HORIZON_MAX_PROCESSES:=$auto_horizon}"
 : "${HORIZON_WORKER_MEMORY_MB:=$auto_horizon_mem}"
 : "${HORIZON_WORKER_MAX_TIME:=0}"
 : "${HORIZON_WORKER_MAX_JOBS:=0}"
+: "${ENABLE_HORIZON:=false}"
+: "${ENABLE_QUEUE_WORKER:=true}"
+: "${QUEUE_WORKER_MEMORY_MB:=$auto_queue_mem}"
+: "${QUEUE_WORKER_MAX_TIME:=3600}"
+: "${QUEUE_WORKER_MAX_JOBS:=10000}"
+: "${AUTO_MIGRATE:=true}"
 
 export OCTANE_WORKERS OCTANE_TASK_WORKERS OCTANE_MAX_REQUESTS \
-       OCTANE_GARBAGE_MB OCTANE_MAX_EXECUTION_TIME \
+       OCTANE_GARBAGE_MB OCTANE_MAX_EXECUTION_TIME OCTANE_CACHE_ROWS OCTANE_CACHE_BYTES \
        HORIZON_MAX_PROCESSES \
        HORIZON_WORKER_MEMORY_MB HORIZON_WORKER_MAX_TIME HORIZON_WORKER_MAX_JOBS \
-       RESOURCE_PROFILE
+       ENABLE_HORIZON ENABLE_QUEUE_WORKER QUEUE_WORKER_MEMORY_MB \
+       QUEUE_WORKER_MAX_TIME QUEUE_WORKER_MAX_JOBS AUTO_MIGRATE RESOURCE_PROFILE
 
-echo "[entrypoint] Auto-tune (profile=${RESOURCE_PROFILE}): cpus=${CPUS} mem=${MEM_MIB}MiB slots=${SLOTS} -> octane=${OCTANE_WORKERS} horizon=${HORIZON_MAX_PROCESSES} horizon_worker_mem=${HORIZON_WORKER_MEMORY_MB}MB"
-echo "[entrypoint] Horizon runs a single supervisor (queues: traffic_fetch, default); it scales 1..${HORIZON_MAX_PROCESSES} on demand."
+if [ "$ENABLE_HORIZON" = "true" ]; then
+    echo "[entrypoint] Auto-tune (profile=${RESOURCE_PROFILE}): cpus=${CPUS} mem=${MEM_MIB}MiB slots=${SLOTS} -> octane=${OCTANE_WORKERS} queue_mode=horizon horizon=${HORIZON_MAX_PROCESSES} horizon_worker_mem=${HORIZON_WORKER_MEMORY_MB}MB"
+elif [ "$ENABLE_QUEUE_WORKER" = "true" ]; then
+    echo "[entrypoint] Auto-tune (profile=${RESOURCE_PROFILE}): cpus=${CPUS} mem=${MEM_MIB}MiB slots=${SLOTS} -> octane=${OCTANE_WORKERS} queue_mode=worker worker_memory=${QUEUE_WORKER_MEMORY_MB}MB octane_cache=${OCTANE_CACHE_ROWS}x${OCTANE_CACHE_BYTES}B"
+elif [ "${QUEUE_CONNECTION:-}" = "sync" ]; then
+    echo "[entrypoint] Auto-tune (profile=${RESOURCE_PROFILE}): cpus=${CPUS} mem=${MEM_MIB}MiB slots=${SLOTS} -> octane=${OCTANE_WORKERS} queue_mode=inline octane_cache=${OCTANE_CACHE_ROWS}x${OCTANE_CACHE_BYTES}B"
+else
+    echo "[entrypoint] Auto-tune (profile=${RESOURCE_PROFILE}): cpus=${CPUS} mem=${MEM_MIB}MiB slots=${SLOTS} -> octane=${OCTANE_WORKERS} queue_mode=none"
+fi
 
-echo "[entrypoint] Starting services (caddy=${ENABLE_CADDY} web=${ENABLE_WEB} horizon=${ENABLE_HORIZON})..."
+echo "[entrypoint] Starting services (caddy=${ENABLE_CADDY} web=${ENABLE_WEB} queue_worker=${ENABLE_QUEUE_WORKER} horizon=${ENABLE_HORIZON})..."
 # Drop stale Octane/WorkerMan state files so the new master does not signal
 # PIDs left over from a previous container run (causes Swoole kill EPERM).
 rm -f /www/storage/logs/octane-server-state.json 2>/dev/null || true
 chown -R www:www /www 2>/dev/null || true
 chown redis:redis /data 2>/dev/null || true
+
+# Pulling a new image should apply its migrations before the long-lived
+# workers start. Only the default supervised command is migrated here; explicit
+# commands such as `php artisan xboard:install` keep their original behavior.
+if [ "${AUTO_MIGRATE}" = "true" ] && [ "${1:-}" = "/usr/local/bin/xboard-supervise" ] && grep -Eq '^INSTALLED=(true|1)' /www/.env 2>/dev/null; then
+    echo "[entrypoint] Applying database migrations"
+    attempt=1
+    until su -s /bin/sh www -c 'cd /www && php artisan migrate --force --no-interaction'; do
+        if [ "$attempt" -ge 3 ]; then
+            echo "[entrypoint] Migration failed after ${attempt} attempts" >&2
+            exit 1
+        fi
+        attempt=$((attempt + 1))
+        sleep 2
+    done
+fi
 exec "$@"

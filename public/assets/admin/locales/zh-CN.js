@@ -1907,8 +1907,9 @@ window.XBOARD_TRANSLATIONS['zh-CN'] = {
       },
       "status": {
         "0": "未运行",
-        "1": "无人使用或异常",
-        "2": "运行正常"
+        "1": "同步异常或上报中断",
+        "2": "运行正常",
+        "3": "外部节点"
       },
       "childNode": "子节点",
       "actions_dropdown": {

@@ -116,19 +116,17 @@ docker compose -f compose.image.yaml up -d
 docker compose -f compose.image.yaml logs -f xboard
 ```
 
-看到这三行说明起来了：
+看到自动调优、迁移结果以及 `[supervisor]` 启动行说明起来了（PID 每次不同）：
 
 ```
-octane_00   entered RUNNING state
-horizon_00  entered RUNNING state
-redis_00    entered RUNNING state
+[entrypoint] Auto-tune (profile=minimal): cpus=2 mem=512MiB slots=3 -> octane=1 queue_mode=inline ...
+[entrypoint] Applying database migrations
+[supervisor] redis=17 web=22 queue=off horizon=off caddy=off
 ```
 
-同时会打印一行自动调优结果，可用来确认进程数：
-
-```
-[entrypoint] Auto-tune (profile=balanced): cpus=2 mem=1024MiB slots=9 -> octane=2 horizon=2 horizon_worker_mem=256MB
-```
+> 新镜像默认 `AUTO_MIGRATE=true`：只有以默认 supervisor 命令启动且 `.env` 已标记 `INSTALLED=true/1` 时，
+> entrypoint 才会在启动 worker 前执行 `php artisan migrate --force --no-interaction`（最多重试 3 次）。
+> `docker compose run ... php artisan xboard:install` 等显式命令不会触发迁移。
 
 ### 4. 配置对外地址
 
@@ -204,6 +202,20 @@ docker exec xboard php /www/artisan tinker --execute='echo hash("crc32b", config
 新建节点时如果没勾权限组，会自动加入**全部现有权限组** —— 否则节点建完对任何用户
 都不可见，XrayR 拉不到用户。编辑时手动清空则尊重你的选择。
 
+### 导入外部节点（分享链接）
+
+如果你已经有一个部署在别处、**不打算接入本面板 XrayR** 的节点（例如自建外部 VLESS / VMess / SS 节点、CF 优选链接），只想让它跟随你的订阅一起下发：
+
+- **后台界面**：**节点管理 → 节点管理** 列表右上角点 **「导入链接」**，把一条或多条 `vless://` / `vmess://` / `ss://` 链接粘贴进文本框（每行一条）确认即可。默认加入全部权限组。导入后在后台节点列表里会显示蓝色圆点，鼠标悬停提示 **「外部节点」**。
+- **命令行**：`docker exec xboard php artisan server:import "vless://..." --name-prefix="外部-"`（多条链接作为多个参数传入；可用 `--group-ids=1,2` 指定权限组）。
+- **API**：`POST /api/v2/<secure_path>/server/manage/importLinks`，JSON `{"links": "链接文本或多行", "group_ids": ["1"]}`，返回 `{created, nodes, failed}`，部分链接解析失败不影响其余节点入库并返回逐条原因。
+
+与本地托管节点（`node_source = local`，默认）的区别：
+- 使用链接自带的**固定 UUID / 密码**下发给所有订阅者，不按面板用户 UUID 派生；名称中的 `#备注` 会 URL 解码作为节点名。
+- 只进订阅、**不交给本地面板 XrayR 托管**：`/UniProxy` 等后端接口对外部节点返回 `404 + X-Node-State: absent`，防止外部节点 ID 被误配到 XrayR 后当作本地入站启动。
+- 不套用 XrayR 的功能裁剪（例如外部节点的 ECH / multiplex 不会被强制关闭）；`tls_settings.ech` 额外支持 `doh_url`（解析 `ech=<域名>+<DoH>` 动态格式），并在通用 VLESS 链接（v2rayN/v2rayNG）和 Shadowrocket 中保留 `ech` 参数；mihomo（≥ 1.19.9）和 sing-box（≥ 1.5.0）下发原生 ECH 配置，低于最低版本的 mihomo/sing-box 客户端会自动隐藏不兼容的 ECH 节点。
+- **流量不经过本面板**，所以外部节点的用量不会计入面板套餐流量；所有订阅到它的用户共用同一个外部凭据。后台可用原有编辑界面修改名称、权限组、排序、显示/启停，固定凭据和 ECH DoH 参数会保留。
+
 ### 分配订阅
 
 后台 **用户管理 → 编辑用户 → 订阅**，下拉选「章鱼哥专属」并保存。
@@ -249,7 +261,8 @@ foreach ($d->query("select value from v2_settings where name=\"server_token\"") 
 前两个支持 `ETag` / `304`，XrayR 轮询时不会重复传输。后两个每个上报周期一次，数据只放缓存，节点停报 5 分钟后过期。
 
 节点状态圆点：红 = 未运行（5 分钟没拉过配置）；黄 = 无人使用或异常（没有流量上报，**或节点拒绝了最新配置**）；绿 = 正常。
-节点拒绝配置时仍用上一份有效配置运行，悬浮框里「内核状态」显示 OFF，具体原因见面板日志
+内核健康判定要求 `status.sync` 存在、`sync.error` 为空且显式 `sync.ok` 不为 false；缺字段不会被误报为健康。
+资源 `used` 会限制在 `[0, total]`。节点拒绝配置时仍用上一份有效配置运行，悬浮框里「内核状态」显示 OFF，具体原因见面板日志
 （`Node rejected its configuration`）或接口 `/server/manage/getNodes` 返回的 `metrics.sync_error`。
 
 节点在后台被关闭（`enabled = false`）后，`config` / `user` 返回 `410` + 响应头 `X-Node-State: disabled`，
@@ -313,26 +326,33 @@ foreach ($d->query("select email, token from v2_user") as $r) echo $r["email"], 
 
 ### 用户能不能连上节点，只看四个字段
 
-`ServerService::getAvailableUsers()` 是 XrayR `user` 接口的唯一数据源：
+`User::scopeServiceAvailable()` 是节点下发、订阅和用户自助共用的唯一可用性条件，
+`ServerService::getAvailableUsers()` 只是再叠加权限组：
 
 ```php
-whereIn('group_id', $node->group_ids)                    // 权限组要包含该节点
-where(fn ($q) => $q->where('transfer_enable', 0)          // 不限量，或
-                    ->orWhereRaw('u + d < transfer_enable')) // 没跑超流量
-where(fn ($q) => $q->where('expired_at', '>=', time())
-                    ->orWhere('expired_at', null)        // 永久
-                    ->orWhere('expired_at', 0))          // 旧库的永久
-where('banned', 0)                                       // 没被封
+where('banned', 0)
+where(fn ($q) => $q->whereNull('expired_at')->orWhere('expired_at', 0)->orWhere('expired_at', '>=', time()))
+where(fn ($q) => $q->whereNull('transfer_enable')
+                    ->orWhere('transfer_enable', 0)       // NULL / 0 都不限量
+                    ->orWhereRaw('(COALESCE(u, 0) + COALESCE(d, 0)) < transfer_enable'))
+// 节点接口再 whereIn('group_id', $node->group_ids)
 ```
 
-`transfer_enable = 0` 表示不限量（以前会被 `u + d < 0` 排除，永远下发不到节点）。
+`transfer_enable` 为 `NULL` 或 `0` 都不限量；负数是无效额度，不会被当成不限量。
+`UserService::isAvailable()` 与订阅入口复用同一条件，旧库永久用户、不限量用户不会再出现
+「XrayR 能拉到但订阅 403」或「订阅能拿节点但后端没有这个用户」。表单写入也收紧为非负整数。
 
 **`plan_id` 一次都不出现。** 四个条件任一不满足，节点就看不到这个人，
 表现为「面板里有用户、XrayR 日志也正常、但客户端就是连不上」。
 
-另外两个开关作用在节点上：节点 `enabled = false` 时 XrayR 整个停止服务（见[对接 XrayR](#对接-xrayr)）；
-节点设了流量上限（`v2_server.transfer_enable`）且 `u + d` 已用满时，订阅里不再出现这个节点。
+另外两个开关作用在节点上：节点 `enabled = false` 或有限额度 `u + d >= transfer_enable` 时，
+`config/user` 都返回 `410 + X-Node-State: disabled`，XrayR 停止该节点；恢复启用或重置节点流量后自动重新上线。
+`push` 仍放行用于回收停机前最后一段流量。订阅同时过滤禁用节点和额度已满节点。
 节点的 `u` / `d` 由 `TrafficFetchJob` 按「本批流量 × 节点倍率」累加，后台「重置节点流量」清的就是它。
+
+> `push` 整批严格校验 UID 和上下行流量必须为非负整数，负数、浮点、布尔、科学计数法或混入非法项会返回
+> HTTP 422，不再“静默丢一部分却回复成功”。流量 Job 在一个数据库事务中更新用户与节点计数，失败重试
+> 不会留下半提交；`tries=3`、`backoff=5`。权限组存储统一为字符串 ID 数组，并兼容 SQLite 旧数据中的数字 ID。
 
 ### `expired_at`：`0` 与 `NULL` 都表示永久
 
@@ -436,32 +456,42 @@ python strip_admin_ui.py --apply    # 执行，自动备份 .bak-menu-removal
 
 ## 运行时
 
-### 三个常驻进程
+### 常驻进程与队列模式
 
-由 supervisord 管理（`.docker/supervisor/supervisord.conf`），缺一不可：
+容器 PID 1 是轻量 shell supervisor（`.docker/supervise.sh`），不再安装 Python `supervisord`。
+它负责拉起子进程、透传停止信号，并在 Octane/队列等必要子进程异常退出时结束容器，让 Docker 的
+`restart` 策略重启。各组件：
 
-| 进程 | 作用 | 关掉会怎样 |
+| 进程 | 是否默认启动 | 作用 |
 |---|---|---|
-| `octane:start` | HTTP 服务（PHP 常驻）+ 定时任务调度 | 站点 502，调度也停 |
-| `horizon` | 队列消费（流量落库） | 流量不上报，用户流量永远 0 |
-| `redis-server` | 缓存 + 队列 backend | 全局报错 |
+| `octane:start` | 是 | HTTP 服务（Swoole master/manager/task worker/app worker）+ 定时任务调度 |
+| `redis-server` | 是（`ENABLE_REDIS=true`） | 缓存、锁、流量队列；仅 Unix socket，关闭 RDB，`maxmemory 128mb / noeviction` |
+| `queue:work` | 否（compose 默认内联） | 单进程直消费 `traffic_fetch,default`；适合推送频繁或用户较多的部署 |
+| `horizon` | 否（需显式开启） | 旧 Horizon 模式；master + supervisor + 每队列 worker 内存开销最大 |
+| `caddy` | 否（`ENABLE_CADDY=false`） | 只有使用镜像内置反代时才启动 |
 
-检查：
+`traffic_fetch` 是精简版唯一队列。`compose.image.yaml` 面向单租户，设置
+`QUEUE_CONNECTION=sync` + `ENABLE_QUEUE_WORKER=false`，`TrafficFetchJob` 在 `push` 请求内同步完成，
+少一个常驻 PHP worker。**用户多、上报频繁或要求 HTTP 快速返回时**，删掉 `QUEUE_CONNECTION=sync`，
+改成 `ENABLE_QUEUE_WORKER=true`（可选 `QUEUE_WORKER_MEMORY_MB=64`），即多一个独立消费者，不阻塞 HTTP。
+`ENABLE_HORIZON=true` 仍可回退旧模式，但不要和 `ENABLE_QUEUE_WORKER=true` 同时消费同一队列。
 
-```bash
-docker exec xboard ps -o args | grep -oE 'octane:start|horizon|redis-server' | sort -u
-```
+#### 实测内存（131 测试机，Docker 29.10，2 CPU / 512 MiB 限制，SQLite + Redis，外置 Caddy 关闭）
 
-> `ps` 是 BusyBox 版，**不支持** `aux --sort`，只能用 `ps -o args`。
+测试方法：从镜像新建容器 → `curl` 首页确认 HTTP 200 → 静置 10 秒 → `docker stats --no-stream`。
+`docker stats` 含可回收 page cache，会随重启/容器内诊断命令波动；下面是同一环境下新建容器的稳态对比：
 
-启动后内存占用（本环境实测，2 核 / 2 GB，`ENABLE_CADDY=false`）：
+| 镜像/模式 | 队列进程 | `docker stats` | 相对旧默认 |
+|---|---|---:|---:|
+| 旧版 `minimal` | Horizon master + supervisor + worker | 314–334 MiB | 基线 |
+| 新版 `minimal` | 单进程 `queue:work --memory=64` | **198 MiB** | 约 −116 MiB（−37%） |
+| 新版 `minimal` + compose 默认 | 无（`sync` 内联） | **150–164 MiB**（多次新建容器） | 约 −150～−184 MiB（−48%～−55%） |
+| 同上，`docker restart` 后再次静置 | 无 | 124.1 MiB | page cache 已稳定时的参考值 |
 
-| `RESOURCE_PROFILE` | 自动算出的 worker | `docker stats` |
-|---|---|---|
-| `balanced`（原默认） | octane 2 + horizon 2 | 394 MiB |
-| `minimal` + 显式 `OCTANE_WORKERS=1` / `HORIZON_MAX_PROCESSES=1` | octane 1 + horizon 1 | **346–360 MiB** |
-
-单租户面板（2 个用户、一个 `traffic_fetch` 队列）用 1+1 足够，`compose.image.yaml` 里已按此配置。
+抹掉 Horizon 后单容器先从约 314 MiB 降到 179 MiB；再去掉 Python supervisor（约 24 MiB）、把
+Octane cache table 从 `1000×8192 B` 降到 `32×512 B`、并用轻量队列/内联后达到上表结果。
+`OCTANE_GARBAGE_MB=48` 和 `queue:work --memory=64 --max-time=3600 --max-jobs=10000` 用于长时间运行
+时更早回收/重启，避免 RSS 慢慢爬升；真正大流量场景应选独立 worker 模式并自行增加资源。
 
 > **不要设 `OCTANE_TASK_WORKERS=0`**。实测 351.8 MiB → 390.9 MiB：Swoole 把 0 当成"未设置"，
 > 退化成 `task_worker_num = worker_num`，反而多一个 worker。要省内存就设 `1`（默认）。
@@ -565,7 +595,7 @@ app/
 ├── Support/              Setting（带 Redis 缓存）· ProtocolManager
 └── Jobs/                 TrafficFetchJob（用户与节点流量落库）
 
-.docker/                  Dockerfile 配套（supervisor / caddy / entrypoint）
+.docker/                  Dockerfile 配套（supervise.sh / caddy / entrypoint）
 compose.image.yaml        唯一的部署文件
 public/assets/admin/      后台面板 dist（前端源码不在此仓库）
 docs/slimming-report.md   精简过程记录

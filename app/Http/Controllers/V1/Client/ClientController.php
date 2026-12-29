@@ -201,10 +201,11 @@ class ClientController extends Controller
         }
         if (!(int) admin_setting('show_info_to_server_enable', 0))
             return;
-        $useTraffic = $user['u'] + $user['d'];
-        $totalTraffic = $user['transfer_enable'];
-        $remainingTraffic = Helper::trafficConvert($totalTraffic - $useTraffic);
-        $expiredDate = $user['expired_at'] ? date('Y-m-d', $user['expired_at']) : __('长期有效');
+        $remainingTraffic = $user->hasUnlimitedTraffic()
+            ? __('不限量')
+            : Helper::trafficConvert($user->getRemainingTraffic());
+        $expiredTimestamp = (int) ($user['expired_at'] ?? 0);
+        $expiredDate = $expiredTimestamp > 0 ? date('Y-m-d', $expiredTimestamp) : __('长期有效');
         $userService = new UserService();
         $resetDay = $userService->getResetDay($user);
         array_unshift($servers, array_merge($servers[0], [

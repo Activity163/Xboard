@@ -48,15 +48,25 @@ class NodeReportService
      */
     public static function normalizeStatus(array $data): array
     {
-        $pair = static fn($value) => [
-            'total' => max(0, (int) data_get($value, 'total', 0)),
-            'used' => max(0, (int) data_get($value, 'used', 0)),
-        ];
-        $error = data_get($data, 'sync.error');
+        $pair = static function ($value) {
+            $total = max(0, (int) data_get($value, 'total', 0));
+            $used = min($total, max(0, (int) data_get($value, 'used', 0)));
+            return ['total' => $total, 'used' => $used];
+        };
+        $sync = data_get($data, 'sync');
+        $hasSync = is_array($sync);
+        $error = $hasSync ? ($sync['error'] ?? null) : null;
         $error = is_string($error) && trim($error) !== ''
             ? mb_substr(trim($error), 0, self::MAX_ERROR_LENGTH)
             : null;
-        $lastSyncAt = (int) data_get($data, 'sync.last_sync_at', 0);
+        $lastSyncAt = $hasSync ? (int) ($sync['last_sync_at'] ?? 0) : 0;
+        $ok = true;
+        if ($hasSync && array_key_exists('ok', $sync)) {
+            // 同时兼容布尔值以及 "true"/"false"/0/1；非法值按不健康处理。
+            $ok = filter_var($sync['ok'], FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) === true;
+        }
+        // 新节点显式上报 sync.error / sync.ok；老版本缺 sync 字段时不能默认健康。
+        $healthy = $hasSync && $error === null && $ok;
 
         return [
             'load_status' => [
@@ -71,7 +81,7 @@ class NodeReportService
                 'total_users' => max(0, (int) data_get($data, 'users', 0)),
                 'goroutines' => max(0, (int) data_get($data, 'goroutines', 0)),
                 // 前端「内核状态」：最近一次同步成功为 ON；失败为 OFF（节点仍用上一份有效配置运行）
-                'kernel_status' => $error === null,
+                'kernel_status' => $healthy,
                 'sync_error' => $error,
                 'last_sync_at' => $lastSyncAt > 0 ? $lastSyncAt : null,
             ],

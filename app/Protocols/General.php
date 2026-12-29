@@ -182,6 +182,9 @@ class General extends AbstractProtocol
                 if (data_get($protocol_settings, 'tls_settings.allow_insecure')) {
                     $config['allowInsecure'] = '1';
                 }
+                if ($ech = Helper::formatEchShareParam(data_get($protocol_settings, 'tls_settings.ech'))) {
+                    $config['ech'] = $ech;
+                }
                 break;
             case 2: //reality
                 $config['security'] = "reality";

@@ -97,7 +97,7 @@ git reset --hard <批次commit>      # 回退到某批次
 | 前端 dist | `theme/Xboard` 与 `public/assets/admin` 已删，首页改为存活探测。后台管理只能走 API（curl / 脚本） |
 | 插件系统骨架 | 保留（`HookManager` 被 25+ 处引用，删除需改大量调用点）。`plugins-core/` 已清空，等于空转 |
 | `composer.lock` | **未重新生成**。本地 `composer install` 仍会拉取旧 lock 里的多余包；如需彻底精简，在虚拟机上跑 `composer update --no-dev` |
-| 队列 | `TrafficFetchJob` 走 `traffic_fetch` 队列，需要常驻 worker（`php artisan queue:work` 或 Horizon） |
+| 队列 | `TrafficFetchJob` 走 `traffic_fetch` 队列；异步模式需要常驻 worker（`php artisan queue:work` 或 Horizon），新版 Docker 单租户默认用 `QUEUE_CONNECTION=sync` 内联执行，省去该进程 |
 | 邮件提醒 | 已移除，收不到到期/流量提醒邮件 |
 
 ---
@@ -259,4 +259,3 @@ docker compose -f compose.image.yaml logs -f xboard
 
 > 生产环境用**外挂 Caddy**（独立容器）反代，`compose.image.yaml` 里已设
 > `ENABLE_CADDY=false` 并接入 `nezha-dashboard_default` external 网络。
-

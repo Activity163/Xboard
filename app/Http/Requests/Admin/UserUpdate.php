@@ -18,7 +18,7 @@ class UserUpdate extends FormRequest
             'id' => 'required|integer',
             'email' => 'email:strict',
             'password' => 'nullable|min:8',
-            'transfer_enable' => 'numeric',
+            'transfer_enable' => 'nullable|integer|min:0',
             'expired_at' => 'nullable|integer',
             'banned' => 'bool',
             'plan_id' => 'nullable|integer',

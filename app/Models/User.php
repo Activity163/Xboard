@@ -130,7 +130,35 @@ class User extends Authenticatable
     public function isActive(): bool
     {
         return !$this->banned && 
-               ($this->expired_at === null || $this->expired_at > time());
+               ($this->expired_at === null || (int) $this->expired_at === 0 || $this->expired_at > time());
+    }
+
+    /**
+     * 0 和 NULL 都表示不限量；负数是无效额度，不视为不限量。
+     */
+    public function hasUnlimitedTraffic(): bool
+    {
+        return $this->transfer_enable === null || (int) $this->transfer_enable === 0;
+    }
+
+    /**
+     * 节点下发、订阅和用户自助共用同一可用性条件，避免出现
+     * “XrayR 能拉到用户但用户拿不到订阅”或相反的割裂状态。
+     */
+    public function scopeServiceAvailable(Builder $query): Builder
+    {
+        return $query
+            ->where('banned', 0)
+            ->where(function (Builder $q) {
+                $q->whereNull('expired_at')
+                    ->orWhere('expired_at', 0)
+                    ->orWhere('expired_at', '>=', time());
+            })
+            ->where(function (Builder $q) {
+                $q->whereNull('transfer_enable')
+                    ->orWhere('transfer_enable', 0)
+                    ->orWhereRaw('(COALESCE(u, 0) + COALESCE(d, 0)) < transfer_enable');
+            });
     }
 
     /** 
@@ -138,7 +166,7 @@ class User extends Authenticatable
      */
     public function isAvailable(): bool
     {     
-        return $this->isActive() && $this->getRemainingTraffic() > 0;   
+        return $this->isActive() && ($this->hasUnlimitedTraffic() || $this->getRemainingTraffic() > 0);
     }
 
     /**
@@ -164,8 +192,11 @@ class User extends Authenticatable
      */
     public function getRemainingTraffic(): int
     {
+        if ($this->hasUnlimitedTraffic()) {
+            return PHP_INT_MAX;
+        }
         $used = $this->getTotalUsedTraffic();
-        $total = $this->transfer_enable ?? 0;
+        $total = (int) $this->transfer_enable;
         return max(0, $total - $used);
     }
 

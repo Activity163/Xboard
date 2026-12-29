@@ -72,6 +72,10 @@ class Server extends Model
     public const STATUS_OFFLINE = 0;
     public const STATUS_ONLINE_NO_PUSH = 1;
     public const STATUS_ONLINE = 2;
+    public const STATUS_EXTERNAL = 3;
+
+    public const SOURCE_LOCAL = 'local';
+    public const SOURCE_EXTERNAL = 'external';
 
     public const CHECK_INTERVAL = 300; // 5 minutes in seconds
 
@@ -121,6 +125,26 @@ class Server extends Model
         'd' => 'integer',
         'machine_id' => 'integer',
     ];
+
+    /**
+     * group_ids 始终以字符串 ID 存储（例如 ["1"]）。
+     * SQLite 的 json_each 比较区分整数/字符串，后台若提交 [1] 会导致
+     * whereJsonContains('group_ids', '1') 永远匹配不到，订阅拿不到任何节点。
+     */
+    public function setGroupIdsAttribute($value): void
+    {
+        if (is_string($value)) {
+            $decoded = json_decode($value, true);
+            $value = is_array($decoded) ? $decoded : [];
+        }
+        $ids = [];
+        foreach ((array) $value as $id) {
+            if (is_int($id) || (is_string($id) && ctype_digit($id))) {
+                $ids[] = (string) $id;
+            }
+        }
+        $this->attributes['group_ids'] = json_encode(array_values(array_unique($ids)));
+    }
 
     private const MULTIPLEX_CONFIGURATION = [
         'multiplex' => [
@@ -179,6 +203,8 @@ class Server extends Model
                 'enabled' => ['type' => 'boolean', 'default' => false],
                 'config' => ['type' => 'string', 'default' => null],
                 'query_server_name' => ['type' => 'string', 'default' => null],
+                // 动态 ECH 的 DoH 查询地址（对应分享链接 ech=<域名>+<DoH> 中的后半段）
+                'doh_url' => ['type' => 'string', 'default' => null],
                 'key' => ['type' => 'string', 'default' => null],
                 'key_path' => ['type' => 'string', 'default' => null],
                 'config_path' => ['type' => 'string', 'default' => null],
@@ -319,20 +345,65 @@ class Server extends Model
         return $type ? in_array(self::normalizeType($type), self::VALID_TYPES, true) : true;
     }
 
+    /**
+     * 是否为外部导入节点（只随订阅下发固定凭据，不交由本面板 XrayR 托管）。
+     */
+    public function isExternal(): bool
+    {
+        return ($this->getAttribute('node_source') ?? self::SOURCE_LOCAL) === self::SOURCE_EXTERNAL;
+    }
+
     public function getAvailableStatusAttribute(): int
     {
-        $now = time();
-        if (!$this->last_check_at || ($now - self::CHECK_INTERVAL) >= $this->last_check_at) {
+        if ($this->isExternal()) {
+            return self::STATUS_EXTERNAL;
+        }
+        return self::computeAvailableStatus(
+            time(),
+            $this->last_check_at !== null ? (int) $this->last_check_at : null,
+            $this->load_status,
+            $this->metrics
+        );
+    }
+
+    /**
+     * 计算本地托管节点的可用状态（0 离线、1 同步异常或上报中断、2 在线）。
+     * 在线判定看用户拉取心跳（last_check_at）与后端 /status 状态上报的新鲜度及内核同步状态，
+     * 不再依赖「最近是否推送过非空流量」——空闲期无人跑流量不代表节点异常。
+     */
+    public static function computeAvailableStatus(int $now, ?int $lastCheckAt, ?array $loadStatus, ?array $metrics): int
+    {
+        if ($lastCheckAt === null || ($now - $lastCheckAt) >= self::CHECK_INTERVAL) {
             return self::STATUS_OFFLINE;
         }
-        if (!$this->last_push_at || ($now - self::CHECK_INTERVAL) >= $this->last_push_at) {
+
+        $statusUpdatedAt = isset($loadStatus['updated_at']) ? (int) $loadStatus['updated_at'] : 0;
+        if ($statusUpdatedAt <= 0 || ($now - $statusUpdatedAt) >= self::CHECK_INTERVAL) {
             return self::STATUS_ONLINE_NO_PUSH;
         }
-        // 节点后端拒绝了最新配置（仍用上一份有效配置运行）：显示为黄色「无人使用或异常」（F-14）
-        if (data_get($this->metrics, 'sync_error')) {
-            return self::STATUS_ONLINE_NO_PUSH;
+
+        if ($metrics !== null) {
+            $error = data_get($metrics, 'sync_error');
+            if ((is_string($error) && trim($error) !== '') || ($error !== null && !is_string($error))) {
+                return self::STATUS_ONLINE_NO_PUSH;
+            }
+            if (data_get($metrics, 'kernel_status') === false) {
+                return self::STATUS_ONLINE_NO_PUSH;
+            }
         }
+
         return self::STATUS_ONLINE;
+    }
+
+    /**
+     * 节点流量额度是否已用尽。NULL / 0 表示不限量。
+     */
+    public function isQuotaExhausted(): bool
+    {
+        if ($this->transfer_enable === null || (int) $this->transfer_enable === 0) {
+            return false;
+        }
+        return ((int) $this->u + (int) $this->d) >= (int) $this->transfer_enable;
     }
 
     public function parent(): BelongsTo
@@ -358,7 +429,7 @@ class Server extends Model
         return Attribute::make(
             get: function () {
                 $type = strtoupper($this->type);
-                $serverId = $this->parent_id ?: $this->id;
+                $serverId = $this->id;
                 return Cache::get(CacheKey::get("SERVER_{$type}_LAST_CHECK_AT", $serverId));
             }
         );
@@ -372,7 +443,7 @@ class Server extends Model
         return Attribute::make(
             get: function () {
                 $type = strtoupper($this->type);
-                $serverId = $this->parent_id ?: $this->id;
+                $serverId = $this->id;
                 return Cache::get(CacheKey::get("SERVER_{$type}_LAST_PUSH_AT", $serverId));
             }
         );
@@ -384,7 +455,7 @@ class Server extends Model
     protected function online(): Attribute
     {
         return Attribute::make(
-            get: fn () => (int) Cache::get(CacheKey::get('SERVER_' . strtoupper($this->type) . '_ONLINE_USER', $this->parent_id ?: $this->id), 0)
+            get: fn () => (int) Cache::get(CacheKey::get('SERVER_' . strtoupper($this->type) . '_ONLINE_USER', $this->id), 0)
         );
     }
 
@@ -394,7 +465,7 @@ class Server extends Model
     protected function loadStatus(): Attribute
     {
         return Attribute::make(
-            get: fn () => Cache::get(CacheKey::get('SERVER_' . strtoupper($this->type) . '_LOAD_STATUS', $this->parent_id ?: $this->id))
+            get: fn () => Cache::get(CacheKey::get('SERVER_' . strtoupper($this->type) . '_LOAD_STATUS', $this->id))
         );
     }
 
@@ -405,7 +476,7 @@ class Server extends Model
     {
         return Attribute::make(
             get: function () {
-                $metrics = Cache::get(CacheKey::get('SERVER_' . strtoupper($this->type) . '_METRICS', $this->parent_id ?: $this->id));
+                $metrics = Cache::get(CacheKey::get('SERVER_' . strtoupper($this->type) . '_METRICS', $this->id));
                 if (!is_array($metrics)) {
                     return null;
                 }
@@ -422,6 +493,9 @@ class Server extends Model
     {
         return Attribute::make(
             get: function () {
+                if ($this->isExternal()) {
+                    return 1;
+                }
                 return (time() - 300 > $this->last_check_at) ? 0 : 1;
             }
         );

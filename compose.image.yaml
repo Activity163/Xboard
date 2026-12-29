@@ -41,11 +41,17 @@ services:
       - ./plugins:/www/plugins
       - redis-data:/data
     environment:
-      - RESOURCE_PROFILE=minimal       # 1 octane + 1 horizon is enough for a single-tenant panel
+      - RESOURCE_PROFILE=minimal       # single-tenant lightweight profile
       - OCTANE_WORKERS=1               # explicit: do not scale with host size
-      - HORIZON_MAX_PROCESSES=1        # only the traffic_fetch queue is used
-      - ENABLE_HORIZON=true
+      - OCTANE_GARBAGE_MB=48           # collect sooner; avoids RSS creeping between max-request recycles
+      - ENABLE_HORIZON=false           # Horizon is optional; its master+supervisor+workers cost ~130 MiB
+      - ENABLE_QUEUE_WORKER=false      # inline traffic accounting saves another ~40 MiB of idle RSS
+      - QUEUE_CONNECTION=sync          # TrafficFetchJob runs inside the Octane push request; ideal for a few users
+      # 若用户量较大、push 很频繁，改为 ENABLE_QUEUE_WORKER=true 并删除 QUEUE_CONNECTION=sync；
+      # 这样会多一个常驻 queue:work（实测约 +40 MiB），但不会阻塞 HTTP worker。
+      # - QUEUE_WORKER_MEMORY_MB=64
       - ENABLE_CADDY=false             # 用外挂 Caddy，Octane 直接绑 7001
+      - AUTO_MIGRATE=true              # 更新镜像后启动前自动执行 artisan migrate --force
       - docker=true
 
 networks:

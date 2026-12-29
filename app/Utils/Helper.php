@@ -221,10 +221,35 @@ class Helper
             'enabled' => true,
             'config' => self::trimToNull(data_get($ech, 'config')),
             'query_server_name' => self::trimToNull(data_get($ech, 'query_server_name')),
+            'doh_url' => self::trimToNull(data_get($ech, 'doh_url')),
             'key' => self::trimToNull(data_get($ech, 'key')),
             'key_path' => self::trimToNull(data_get($ech, 'key_path')),
             'config_path' => self::trimToNull(data_get($ech, 'config_path')),
         ], static fn($value) => $value !== null);
+    }
+
+    /**
+     * 生成 VLESS 分享链接用的 ech 参数值：
+     * 优先使用内联 base64 ECHConfigList（config）；否则使用动态格式 <query_server_name>+<doh_url>。
+     */
+    public static function formatEchShareParam($ech = null): ?string
+    {
+        $normalized = self::normalizeEchSettings($ech);
+        if (!$normalized) {
+            return null;
+        }
+
+        $config = data_get($normalized, 'config');
+        if (is_string($config) && $config !== '') {
+            return $config;
+        }
+
+        $queryServerName = data_get($normalized, 'query_server_name');
+        if (!is_string($queryServerName) || $queryServerName === '') {
+            return null;
+        }
+        $dohUrl = data_get($normalized, 'doh_url');
+        return is_string($dohUrl) && $dohUrl !== '' ? "{$queryServerName}+{$dohUrl}" : $queryServerName;
     }
 
     public static function toMihomoEchConfig(?string $config): ?string

@@ -71,15 +71,29 @@ class Server
                 ], 404)
                 ->header(self::NODE_STATE_HEADER, self::NODE_STATE_ABSENT);
         }
+        // 外部节点（导入的分享链接）只随订阅下发，不由本面板的 XrayR 托管。
+        // 若外部节点 ID 被误配到 XrayR，返回 404 + absent 让其后端主动下线，
+        // 防止把外部节点的地址/端口当作本地入站启动。
+        if ($serverInfo->isExternal()) {
+            return response()
+                ->json([
+                    'status' => 'fail',
+                    'message' => 'External subscription-only node is not managed by XrayR',
+                    'data' => null,
+                    'error' => null,
+                ], 404)
+                ->header(self::NODE_STATE_HEADER, self::NODE_STATE_ABSENT);
+        }
         // 禁用的节点不再下发配置与用户，但仍接受 push，
         // 以便后端把下线前最后一段流量上报回来。
         // 只有显式 false 才算禁用：存量库里的 NULL（迁移 2026_04_18
         // 之前没有这一列，之后也没回填）等价于旧行为的启用。
-        if ($serverInfo->enabled === false && !$this->allowsDisabledNode($request)) {
+        $quotaExhausted = $serverInfo->isQuotaExhausted();
+        if (($serverInfo->enabled === false || $quotaExhausted) && !$this->allowsDisabledNode($request)) {
             return response()
                 ->json([
                     'status' => 'fail',
-                    'message' => 'Server is disabled',
+                    'message' => $quotaExhausted ? 'Server quota exhausted' : 'Server is disabled',
                     'data' => null,
                     'error' => null,
                 ], 410)

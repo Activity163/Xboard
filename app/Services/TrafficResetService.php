@@ -92,7 +92,7 @@ class TrafficResetService
     $raw = admin_setting('reset_traffic_method', self::RESET_TRAFFIC_MONTHLY);
     $resetMethod = $raw === null ? self::RESET_TRAFFIC_MONTHLY : (int) $raw;
 
-    if ($resetMethod === self::RESET_TRAFFIC_NEVER || $user->expired_at === NULL) {
+    if ($resetMethod === self::RESET_TRAFFIC_NEVER || $user->expired_at === NULL || (int) $user->expired_at === 0) {
       return null;
     }
 

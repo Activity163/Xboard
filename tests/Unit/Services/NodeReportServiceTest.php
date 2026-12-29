@@ -79,4 +79,45 @@ class NodeReportServiceTest extends TestCase
         $this->assertSame(['total' => 0, 'used' => 0], $status['load_status']['mem']);
         $this->assertSame(NodeReportService::MAX_ERROR_LENGTH, mb_strlen($status['metrics']['sync_error']));
     }
+
+    public function test_explicit_not_ok_is_unhealthy_even_without_error_text(): void
+    {
+        $status = NodeReportService::normalizeStatus([
+            'sync' => ['ok' => false, 'error' => null, 'last_sync_at' => 1700000000],
+        ]);
+
+        $this->assertFalse($status['metrics']['kernel_status']);
+        $this->assertNull($status['metrics']['sync_error']);
+    }
+
+    public function test_missing_sync_information_is_not_reported_as_healthy(): void
+    {
+        $status = NodeReportService::normalizeStatus(['cpu' => 1]);
+
+        $this->assertFalse($status['metrics']['kernel_status']);
+    }
+
+    public function test_xrayr_status_without_ok_field_is_healthy_when_no_error(): void
+    {
+        $status = NodeReportService::normalizeStatus([
+            'sync' => ['error' => '', 'last_sync_at' => 1700000000],
+        ]);
+
+        $this->assertTrue($status['metrics']['kernel_status']);
+        $this->assertSame(1700000000, $status['metrics']['last_sync_at']);
+    }
+
+    public function test_resource_used_is_clamped_to_total(): void
+    {
+        $status = NodeReportService::normalizeStatus([
+            'mem' => ['total' => 100, 'used' => 150],
+            'swap' => ['total' => 0, 'used' => 20],
+            'disk' => ['total' => 50, 'used' => -5],
+            'sync' => ['ok' => true, 'error' => null],
+        ]);
+
+        $this->assertSame(['total' => 100, 'used' => 100], $status['load_status']['mem']);
+        $this->assertSame(['total' => 0, 'used' => 0], $status['load_status']['swap']);
+        $this->assertSame(['total' => 50, 'used' => 0], $status['load_status']['disk']);
+    }
 }

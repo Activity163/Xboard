@@ -1919,8 +1919,9 @@ window.XBOARD_TRANSLATIONS['en-US'] = {
       },
       "status": {
         "0": "Not Running",
-        "1": "Unused or Abnormal",
-        "2": "Running Normal"
+        "1": "Sync Error or Report Stalled",
+        "2": "Running Normal",
+        "3": "External Node"
       },
       "childNode": "Child Node",
       "actions_dropdown": {

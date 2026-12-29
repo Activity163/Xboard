@@ -40,9 +40,14 @@ class UniProxyController extends Controller
             return $this->fail([422, 'Invalid data format']);
         }
 
+        $traffic = ServerService::normalizeTrafficReport($res);
+        if ($traffic === null) {
+            return $this->fail([422, 'Invalid traffic payload']);
+        }
+
         $node = $this->getNodeInfo($request);
 
-        ServerService::processTraffic($node, $res);
+        ServerService::processTraffic($node, $traffic);
 
         return $this->success(true);
     }
